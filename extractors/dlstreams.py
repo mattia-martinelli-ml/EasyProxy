@@ -1,3 +1,4 @@
+import html as _html
 import logging
 import os
 import re
@@ -30,6 +31,61 @@ from extractors.base import BaseExtractor, ExtractorError
 from extractors import dlstreams_embed
 
 logger = logging.getLogger(__name__)
+
+_NTV_HOSTS = frozenset({"ntv.st", "ntv.cx", "ntvs.cx", "ntvstream.top", "ntvx.link"})
+_NTV_PAGE_RE = re.compile(r"^/(?:channel|watch)(?:/|$)", re.IGNORECASE)
+_NTV_EMBED_RE = re.compile(r"^/embed(?:/|$)", re.IGNORECASE)
+_NTV_PREMIUM_RE = re.compile(r"premiumtv/ntv\.php\?id=(\d+)", re.IGNORECASE)
+
+
+def _is_ntv_url(url: str) -> bool:
+    try:
+        parsed = urlparse(str(url or "").strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host not in _NTV_HOSTS:
+        return False
+    path = parsed.path or ""
+    return bool(_NTV_PAGE_RE.match(path) or _NTV_EMBED_RE.match(path))
+
+
+def _ntv_embed_from_page(page_html: str, page_url: str) -> str:
+    raw = ""
+    if BeautifulSoup:
+        try:
+            soup = BeautifulSoup(page_html, "html.parser")
+            script = soup.find("script", attrs={"data-page": "app"})
+            if script is not None:
+                raw = script.string or script.get_text() or ""
+        except Exception:
+            raw = ""
+    if not raw:
+        match = re.search(
+            r"<script[^>]*data-page=[\"']app[\"'][^>]*>(.*?)</script>",
+            page_html or "",
+            re.IGNORECASE | re.DOTALL,
+        )
+        if match:
+            raw = match.group(1)
+    if not raw:
+        return ""
+    try:
+        payload = json.loads(raw.strip())
+    except (TypeError, ValueError):
+        try:
+            payload = json.loads(_html.unescape(raw.strip()))
+        except (TypeError, ValueError):
+            return ""
+    props = payload.get("props") if isinstance(payload, dict) else None
+    embed = str(props.get("embedUrl") or "").strip() if isinstance(props, dict) else ""
+    if not embed:
+        return ""
+    parsed_page = urlparse(page_url)
+    origin = f"{parsed_page.scheme}://{parsed_page.netloc}"
+    return urljoin(origin + "/", embed)
 
 # A valid TS container can still carry an undecodable video track (dlive.sx
 # Player 2: green/black picture, working audio). Decode one frame with the
@@ -376,7 +432,7 @@ class DLStreamsExtractor(BaseExtractor):
     # (6s page + 6s iframe + 6s probe), so 20s was gone after the first player.
     # 40s covers a couple of candidates and still fits REQUEST_TIMEOUT_TOTAL.
     EXTRACT_BUDGET_SECONDS = 60.0
-    # The Turnstile solver may cold-start Chromium (up to ~60s for two attempts).
+    # The Trawl solver may cold-start Camoufox (up to ~60s for two attempts).
     REQUEST_TIMEOUT_TOTAL = 120
     CANDIDATE_TIMEOUT_SECONDS = 15
     # No resolved-URL cache and no host backoff: the extractor endpoint answers
@@ -396,15 +452,13 @@ class DLStreamsExtractor(BaseExtractor):
     PIN_RETRIES = 2
     PIN_RETRY_DELAY = 2.0
     PIN_ATTEMPT_BUDGET = 15.0
-    # The Cloudflare Turnstile gate on the premium player (dembed.st) can fail
-    # in the automated browser ("Verification failed. Reload the page."). One
-    # bounded attempt keeps a broken gate from burning the whole extraction
-    # budget and minutes of zapping before falling back to a working player.
-    PREMIUM_SOLVE_TIMEOUT_SECONDS = 30.0
-    # Once the gate fails on a route, retry the browser solve only after this
-    # backoff: while it is in force the premium candidates are not tried first
-    # and the solve is skipped on that route so fast players run immediately.
-    PREMIUM_GATE_BACKOFF_SECONDS = 300.0
+    # The Cloudflare Turnstile gate on the premium player (dembed.st) can take
+    # 20-45s on WARP or a cold Trawl browser; a 30s cap failed the solve and
+    # put every premium channel into backoff instead of just running slow.
+    PREMIUM_SOLVE_TIMEOUT_SECONDS = 60.0
+    # Once the gate fails on a route, retry the browser solve after a short
+    # backoff instead of locking premium channels out for five minutes.
+    PREMIUM_GATE_BACKOFF_SECONDS = 60.0
     _premium_gate_down_until: dict[str, float] = {}
 
     def __init__(self, request_headers: dict = None, proxies: list = None, bypass_warp: bool = False):
@@ -844,28 +898,30 @@ class DLStreamsExtractor(BaseExtractor):
                 gate_key,
             )
             return None
-        try:
-            from services.turnstile_cdp import solve_premium_ticket
-        except Exception as e:
-            logger.debug("DLStreams: premium solver unavailable: %s", e)
-            return None
         proxy = _cfg.get_solver_proxy_url(getattr(self, "_session_proxy", None))
+        allow_direct = bool(getattr(self, "_force_direct", False)) or _cfg.is_direct_connection_allowed(
+            self.bypass_warp_active
+        )
         logger.debug(
             "DLStreams: premium solver via %s (token route %s)",
             proxy,
             getattr(self, "_session_proxy", None),
         )
+        solution = None
         try:
-            solution = await solve_premium_ticket(
+            from services.turnstile_trawl import solve_premium_ticket as trawl_solve
+            solution = await trawl_solve(
                 page_url,
                 proxy=proxy,
                 timeout=self.PREMIUM_SOLVE_TIMEOUT_SECONDS,
                 parent_url=parent_url,
                 attempts=1,
+                allow_direct=allow_direct,
             )
         except Exception as e:
-            logger.warning("DLStreams: premium solver failed: %s", e)
-            solution = None
+            logger.debug("DLStreams: Trawl premium solver unavailable: %s", e)
+        if solution:
+            logger.info("DLStreams: premium ticket obtained via Trawl for %s", page_url)
         if not solution or not solution.get("success") or not solution.get("ticket"):
             type(self)._premium_gate_down_until[gate_key] = (
                 time.monotonic() + self.PREMIUM_GATE_BACKOFF_SECONDS
@@ -883,7 +939,7 @@ class DLStreamsExtractor(BaseExtractor):
     async def _solve_gated_player(
         self, page_url: str, parent_url: str | None = None
     ) -> tuple[str, str | None] | None:
-        """Solve the xstream Turnstile gate in headless Chromium (best effort).
+        """Solve the xstream Turnstile gate via Trawl (best effort).
 
         ``parent_url`` is the page embedding the player iframe: the player only
         serves its config when loaded from there (a direct navigation gets
@@ -891,26 +947,28 @@ class DLStreamsExtractor(BaseExtractor):
         """
         if str(os.getenv("DLSTREAMS_TURNSTILE_SOLVER", "1")).strip().lower() in {"0", "off", "false", "no"}:
             return None
-        try:
-            from services.turnstile_cdp import solve_player_stream
-        except Exception as e:
-            logger.debug("DLStreams: Turnstile solver unavailable: %s", e)
-            return None
         proxy = _cfg.get_solver_proxy_url(getattr(self, "_session_proxy", None))
+        allow_direct = bool(getattr(self, "_force_direct", False)) or _cfg.is_direct_connection_allowed(
+            self.bypass_warp_active
+        )
         logger.debug(
             "DLStreams: player solver via %s (playback route %s)",
             proxy,
             getattr(self, "_session_proxy", None),
         )
+        solution = None
         try:
-            solution = await solve_player_stream(
+            from services.turnstile_trawl import solve_player_stream as trawl_solve
+            solution = await trawl_solve(
                 page_url,
                 proxy=proxy,
                 parent_url=parent_url,
+                allow_direct=allow_direct,
             )
         except Exception as e:
-            logger.warning("DLStreams: Turnstile solver failed: %s", e)
-            return None
+            logger.debug("DLStreams: Trawl Turnstile solver unavailable: %s", e)
+        if solution:
+            logger.info("DLStreams: player Turnstile gate solved via Trawl")
         if not solution:
             return None
         if not solution.get("success"):
@@ -963,7 +1021,7 @@ class DLStreamsExtractor(BaseExtractor):
         solution = await self._solve_premium_ticket(
             iframe_src, parent_url=parent_url
         )
-        # Chromium runs outside the extraction budget: hand the remaining
+        # Trawl runs outside the extraction budget: hand the remaining
         # work the time the solver consumed.
         deadline += time.monotonic() - solve_started
         if solution:
@@ -1172,7 +1230,64 @@ class DLStreamsExtractor(BaseExtractor):
         self.last_used_proxy = default_proxy
         return default_session
 
-    async def _extract_directly(self, url: str, channel_id: str) -> Dict[str, Any] | None:
+    async def _resolve_ntv_entry(self, url: str) -> tuple[str, str, str]:
+        """Resolve an NTV page/embed URL -> (embed_url, "ntv<id>", page_url)."""
+        page_url = url
+        parsed = urlparse(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        html_headers = {
+            "User-Agent": self.base_headers["User-Agent"],
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+        session = await self._get_session(url)
+        if _NTV_EMBED_RE.match(parsed.path or ""):
+            embed_url = url
+        else:
+            headers = {**html_headers, "Referer": f"{origin}/"}
+            try:
+                status, page_html = await _fetch_stream_page(
+                    session, url, headers, self.CANDIDATE_TIMEOUT_SECONDS
+                )
+            except Exception as exc:
+                raise ExtractorError(f"DLStreams NTV: page request failed: {exc}") from exc
+            if status != 200:
+                raise ExtractorError(f"DLStreams NTV: page returned HTTP {status}")
+            embed_url = _ntv_embed_from_page(page_html, url)
+            if not embed_url:
+                raise ExtractorError("DLStreams NTV: embedUrl not found in page JSON")
+        embed_headers = {**html_headers, "Referer": page_url}
+        try:
+            status, embed_html = await _fetch_stream_page(
+                session, embed_url, embed_headers, self.CANDIDATE_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            raise ExtractorError(f"DLStreams NTV: embed request failed: {exc}") from exc
+        if status != 200:
+            raise ExtractorError(f"DLStreams NTV: embed page returned HTTP {status}")
+        match = _NTV_PREMIUM_RE.search(embed_html or "")
+        if not match:
+            iframe_tag = re.search(
+                r"<iframe[^>]*id=[\"']streamIframe[\"'][^>]*>",
+                embed_html or "",
+                re.IGNORECASE,
+            )
+            if iframe_tag:
+                src_match = re.search(
+                    r"src=[\"']([^\"']+)[\"']", iframe_tag.group(0), re.IGNORECASE
+                )
+                if src_match:
+                    match = re.search(r"id=(\d+)", src_match.group(1), re.IGNORECASE)
+        if not match:
+            raise ExtractorError("DLStreams NTV: premium iframe id not found in embed page")
+        channel_id = f"ntv{match.group(1)}"
+        logger.debug("DLStreams NTV: %s -> %s (%s)", url, embed_url, channel_id)
+        return embed_url, channel_id, page_url
+
+    async def _extract_directly(
+        self, url: str, channel_id: str,
+        player_urls_override: list[str] | None = None,
+        page_referer: str | None = None,
+    ) -> Dict[str, Any] | None:
         """Fast path direct HTTP M3U8 extraction."""
         self._sync_entry_origin_from_url(url)
         entry_session = await self._get_session(url)
@@ -1201,7 +1316,10 @@ class DLStreamsExtractor(BaseExtractor):
         # watch page is not evidence. Try players in order, Player 1 first.
         # Every candidate gets the one-frame video decode probe, so a broken
         # video track is skipped even when its TS container is valid.
-        player_urls = self._prioritize_player_urls(channel_id, requested_url=url)
+        if player_urls_override:
+            player_urls = list(player_urls_override)
+        else:
+            player_urls = self._prioritize_player_urls(channel_id, requested_url=url)
         # Alive but delayed or stuttering players: kept to fall back on the best.
         fallback = None
         # One short reason per failed player, surfaced in a single warning
@@ -1248,7 +1366,7 @@ class DLStreamsExtractor(BaseExtractor):
             try:
                 headers = {
                     "User-Agent": self.base_headers["User-Agent"],
-                    "Referer": url,
+                    "Referer": page_referer or url,
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
                 }
                 
@@ -1464,12 +1582,12 @@ class DLStreamsExtractor(BaseExtractor):
                 # The premium edge needs a per-viewer token on the playlist URL,
                 # so hand over the tokenized URL (validation bundles it too).
                 # Only the premium player gates that token behind Turnstile;
-                # its ticket lasts hours, so Chrome opens on a cache miss only.
+                # its ticket lasts hours, so Trawl opens on a cache miss only.
                 premium_parts = premium_playlist_parts(stream_url)
                 if premium_parts and (
                     "dembed.st" in iframe_src or "premiumtv" in iframe_src
                 ):
-                    # Token first: Chromium only starts when the edge asks for a
+                    # Token first: Trawl only starts when the edge asks for a
                     # ticket, so a valid session never pays the solver cost.
                     stream_url, deadline = await self._premium_token_or_solver(
                         entry_session,
@@ -1614,10 +1732,21 @@ class DLStreamsExtractor(BaseExtractor):
 
     async def extract(self, url: str, **kwargs) -> Dict[str, Any]:
         """Extracts the M3U8 URL and headers bypassing the public watch page."""
-        self._sync_entry_origin_from_url(url)
         self._apply_routing_kwargs(url, kwargs)
-        channel_id = self._extract_channel_id(url)
-        requested_player = urlparse(url)._replace(query="", fragment="").geturl()
+        extra_kwargs: dict[str, Any] = {}
+        if _is_ntv_url(url):
+            embed_url, channel_id, page_url = await self._resolve_ntv_entry(url)
+            self._sync_entry_origin_from_url(embed_url)
+            url = embed_url
+            requested_player = urlparse(url)._replace(query="", fragment="").geturl()
+            extra_kwargs = {
+                "player_urls_override": [embed_url],
+                "page_referer": page_url,
+            }
+        else:
+            self._sync_entry_origin_from_url(url)
+            channel_id = self._extract_channel_id(url)
+            requested_player = urlparse(url)._replace(query="", fragment="").geturl()
         req_mode = (
             requested_player if requested_player in self._build_player_urls(channel_id)
             else "default"
@@ -1629,7 +1758,9 @@ class DLStreamsExtractor(BaseExtractor):
             logger.debug("DLStreams: waiting for in-flight extraction of %s", channel_key)
             result = await existing_task
         else:
-            task = asyncio.create_task(self._extract_impl(url, channel_id=channel_id, **kwargs))
+            task = asyncio.create_task(
+                self._extract_impl(url, channel_id=channel_id, **extra_kwargs, **kwargs)
+            )
             self._inflight_extract_tasks[channel_key] = task
             try:
                 result = await task
@@ -1639,7 +1770,12 @@ class DLStreamsExtractor(BaseExtractor):
                     self._inflight_extract_tasks.pop(channel_key, None)
         return result
 
-    async def _extract_impl(self, url: str, channel_id: str, **kwargs) -> Dict[str, Any]:
+    async def _extract_impl(
+        self, url: str, channel_id: str,
+        player_urls_override: list[str] | None = None,
+        page_referer: str | None = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
         try:
             await self._get_session(url)
 
@@ -1647,7 +1783,11 @@ class DLStreamsExtractor(BaseExtractor):
             direct_error = None
             try:
                 logger.info("DLStreams: Attempting direct browser-less HTTP extraction for %s", f"premium{channel_id}")
-                direct_result = await self._extract_directly(url, channel_id)
+                direct_result = await self._extract_directly(
+                    url, channel_id,
+                    player_urls_override=player_urls_override,
+                    page_referer=page_referer,
+                )
                 if direct_result:
                     logger.info("DLStreams: Direct browser-less extraction succeeded for %s!", f"premium{channel_id}")
                     return direct_result
